@@ -1023,12 +1023,21 @@ def merge_shared(
     compares the bytes before changing anything."""
     rest = {s[0]: s[1:] for s in shared if len(s) >= 2}
     merged = [list(g) for g in groups]
+    in_groups = {f for g in merged for f in g}
     for g in merged:
         extra: list[FullPath] = []
         for f in g:
-            extra.extend(rest.pop(f, []))
+            for p in rest.pop(f, []):
+                if p not in in_groups:
+                    in_groups.add(p)
+                    extra.append(p)
         g.extend(extra)
-    merged.extend([offered, *withheld] for offered, withheld in rest.items())
+    for offered, withheld in rest.items():
+        remaining = [p for p in withheld if p not in in_groups]
+        if remaining:
+            merged.append([offered, *remaining])
+            in_groups.add(offered)
+            in_groups.update(remaining)
     return merged
 
 

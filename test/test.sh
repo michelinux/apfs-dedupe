@@ -1444,6 +1444,27 @@ else
     fail "multi-scope: argv mangled (argv: $(tr '\n' '|' <"$d/argv" 2>/dev/null))"
 fi
 
+# ---- nested --scope behind an execute-only (0111) directory stays scanned ----
+# When the prefilter runs in --stdin mode, dropping a nested scope assumes the
+# walk of its parent reached it. With an enterable-but-unlistable intermediate
+# directory, the parent walk stops at the gate and the nested scope must remain
+# its own root so its duplicates are still found.
+d="$WORK/multi-scope-nested"
+mkdir -p "$d/top/gate/child"
+head -c 65536 /dev/urandom >"$d/top/c1"
+cp -c "$d/top/c1" "$d/top/c2"
+head -c 65536 /dev/urandom >"$d/top/gate/child/dup1"
+cp "$d/top/gate/child/dup1" "$d/top/gate/child/dup2"
+chmod 111 "$d/top/gate"
+nested_out=$("$SCRIPT" --scope "$d/top" --scope "$d/top/gate/child" --min 1 2>/dev/null) || true
+chmod 755 "$d/top/gate"
+case "$nested_out" in
+    *"would clone "*"$d/top/gate/child/dup"*"not re-hashed: 1 files"*)
+        pass "multi-scope: nested scope behind unlistable dir is still scanned under prefilter"
+        ;;
+    *) fail "multi-scope: nested scope behind unlistable dir was skipped (got: $nested_out)" ;;
+esac
+
 # ---- multi-scope validation: root guard, missing, empty, dangling, cross-vol --
 # Every scope must pass the root guard, existence check, and same-volume check;
 # empty --scope= must not silently fall back to cwd, and a dangling --scope at
@@ -1473,11 +1494,11 @@ case "$rc:$err" in
 esac
 rc=0
 err=$("$SCRIPT" --exclude '*.log' --scope 2>&1 >/dev/null) || rc=$?
-if [ "$rc" -ne 0 ]; then
-    pass "multi-scope: dangling --scope after another flag is refused"
-else
-    fail "multi-scope: dangling --scope was accepted (consumed a rotated arg)"
-fi
+case "$rc:$err" in
+    0:*) fail "multi-scope: dangling --scope was accepted (consumed a rotated arg)" ;;
+    *"--scope needs a PATH"*) pass "multi-scope: dangling --scope after another flag is refused" ;;
+    *) fail "multi-scope: unexpected error for dangling --scope (rc=$rc, err=$err)" ;;
+esac
 # /dev is devfs on macOS, always a different st_dev from the APFS data volume.
 rc=0
 err=$("$SCRIPT" --scope "$d/ok" --scope /dev 2>&1 >/dev/null) || rc=$?

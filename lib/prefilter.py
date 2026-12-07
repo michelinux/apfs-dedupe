@@ -95,6 +95,10 @@ VDIR = 2
 # <sys/stat.h>
 UF_COMPRESSED = 0x00000020
 SF_DATALESS = 0x40000000
+# <sys/fcntl.h>
+O_NOFOLLOW_ANY = 0x20000000
+# <sys/syslimits.h> PATH_MAX for realpath(3)
+_MAXPATHLEN = 1024
 
 BULK_BUFFER = 256 * 1024
 
@@ -134,6 +138,9 @@ _lib.getattrlistbulk.argtypes = (
     ctypes.c_uint64,
 )
 _lib.getattrlistbulk.restype = ctypes.c_int
+# char *realpath(const char *file_name, char *resolved_name)
+_lib.realpath.argtypes = (ctypes.c_char_p, ctypes.c_void_p)
+_lib.realpath.restype = ctypes.c_char_p
 
 # With FSOPT_PACK_INVAL_ATTRS every requested attribute of the groups that apply
 # to an entry is packed, zero-filled where the volume has no value, so a file
@@ -320,6 +327,13 @@ class _Prune:
             ):
                 self.rules.append(segs)
 
+    def matches_any(self, path: str) -> bool:
+        """True if path itself or any of its ancestors matches a prune rule."""
+        if not self.rules:
+            return False
+        parts = [c for c in path.split("/") if c]
+        return any(_prune_rule_matches_path(segs, parts) for segs in self.rules)
+
     def matches(self, path: str) -> bool:
         if not self.rules:
             return False
@@ -438,18 +452,201 @@ class _Listed(NamedTuple):
     subdirs: list[str]
 
 
-def _normalize_scopes(scopes: str | Sequence[str]) -> list[str]:
-    """Collapse duplicate and nested scopes so each directory is walked once.
-    Walking a descendant twice would record every file under it twice in
-    Walk.clones and turn a single file into a false clone set with itself."""
+type _DirId = tuple[int, int]
+
+
+def _fclones_order(path: str) -> tuple[int, list[str]]:
+    """Where fclones lists a path within a group. Its Path orders by parent
+    before name, so a shallower path sorts first and paths of one depth compare
+    component by component."""
+    parts = path.split("/")
+    return len(parts), parts
+
+
+def _prune_rule_matches_path(segs: tuple[str, ...], parts: list[str]) -> bool:
+    """True if segs appears as consecutive path components anywhere in parts."""
+    n = len(segs)
+    for i in range(len(parts) - n + 1):
+        if all(fnmatch.fnmatchcase(parts[i + j], segs[j]) for j in range(n)):
+            return True
+    return False
+
+
+def _aliases_may_differ_under_excludes(
+    p1: str, p2: str, excludes: Sequence[str], prune: _Prune
+) -> bool:
+    """True if an --exclude pattern could match paths under p1 differently from
+    paths under p2. Conservative: returns True for any exclude outside _Prune's
+    **/a/b/** form, or when a _Prune rule matches p1 and p2 (or their trailing
+    boundary prefixes) differently."""
+    if p1 == p2 or not excludes:
+        return False
+    if len(prune.rules) != len(excludes):
+        return True
+    parts1 = [c for c in p1.split("/") if c]
+    parts2 = [c for c in p2.split("/") if c]
+    for segs in prune.rules:
+        # _Prune accepts a segment like "a**b" as one component, but fclones
+        # lets an embedded "**" cross "/"; treat that as ambiguous.
+        if any("**" in seg for seg in segs):
+            return True
+        if _prune_rule_matches_path(segs, parts1) != _prune_rule_matches_path(
+            segs, parts2
+        ):
+            return True
+        for k in range(1, len(segs)):
+            m1 = len(parts1) >= k and all(
+                fnmatch.fnmatchcase(parts1[-k + j], segs[j]) for j in range(k)
+            )
+            m2 = len(parts2) >= k and all(
+                fnmatch.fnmatchcase(parts2[-k + j], segs[j]) for j in range(k)
+            )
+            if m1 != m2:
+                return True
+    return False
+
+
+_DATA_PREFIX = "/System/Volumes/Data"
+
+
+def _fclones_spelling(path: str) -> str | None:
+    """Path resolved via libc realpath(3), matching fclones' canonicalization:
+    on-disk case (including APFS Unicode case-folding), /System/Volumes/Data
+    preserved on the Data volume, and separate volume mounts resolved to
+    /Volumes/.... Refuses any path containing a symlink component
+    (O_NOFOLLOW_ANY) and verifies both endpoints still name the same directory
+    so neither an ancestor symlink nor a concurrent rename can redirect the
+    walk outside the requested scope."""
+    try:
+        orig_fd = os.open(
+            path, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW_ANY | os.O_CLOEXEC
+        )
+    except OSError:
+        return None
+    try:
+        orig_st = os.fstat(orig_fd)
+    finally:
+        os.close(orig_fd)
+    buf = ctypes.create_string_buffer(_MAXPATHLEN)
+    raw = _lib.realpath(os.fsencode(path), buf)
+    if not raw:
+        return None
+    real = _describable(raw)
+    if real is None:
+        return None
+    try:
+        real_fd = os.open(
+            real, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW_ANY | os.O_CLOEXEC
+        )
+    except OSError:
+        return None
+    try:
+        if not os.path.samestat(orig_st, os.fstat(real_fd)):
+            return None
+    finally:
+        os.close(real_fd)
+    return real
+
+
+def _firmlink_aliases(abspath: str) -> list[str]:
+    """abspath plus its /System/Volumes/Data counterpart (in either direction)
+    when both name the same directory."""
+    aliases = [abspath]
+    if abspath.startswith(_DATA_PREFIX + "/"):
+        other = abspath[len(_DATA_PREFIX) :] or "/"
+    elif abspath != _DATA_PREFIX:
+        other = _DATA_PREFIX + abspath
+    else:
+        return aliases
+    try:
+        if os.path.samestat(os.lstat(abspath), os.lstat(other)):
+            aliases.append(other)
+    except OSError:
+        pass
+    return aliases
+
+
+def _dedupe_scopes(
+    scopes: str | Sequence[str], excludes: Sequence[str], prune: _Prune
+) -> tuple[list[tuple[str, _DirId]], bool]:
+    """Collapse scopes that name the same directory (same device and inode),
+    including case-insensitive and firmlink aliases, keeping the spelling that
+    sorts first under _fclones_order so the canonical matches a plain scan.
+    Each kept scope is normalized to its on-disk case (_fclones_spelling) so
+    shared-report representatives match the paths fclones emits for
+    merge_shared(). Returns (kept, incomplete); incomplete is True if two
+    distinct spellings of one directory may differ under --exclude, so
+    collapsing or withholding could disagree with fclones. Nested scopes are
+    kept here and resolved during the walk, so a descendant behind an
+    unlistable intermediate directory is not dropped."""
     raw = [scopes] if isinstance(scopes, str) else list(scopes)
-    normalized = [s.rstrip("/") or "/" for s in raw]
-    kept: list[str] = []
-    for s in sorted(set(normalized), key=len):
-        if any(k == "/" or s.startswith(k + "/") for k in kept):
+    seen: dict[_DirId, int] = {}
+    kept: list[tuple[str, _DirId]] = []
+    incomplete = False
+    for s in raw:
+        norm = s.rstrip("/") or "/"
+        st = os.lstat(norm)
+        key = (st.st_dev, st.st_ino)
+        real = _fclones_spelling(norm)
+        if real is None:
+            if excludes:
+                incomplete = True
+            spelling = norm
+        else:
+            spelling = real
+            try:
+                rst = os.lstat(spelling)
+                if (rst.st_dev, rst.st_ino) != key:
+                    incomplete = True
+            except OSError:
+                incomplete = True
+        idx = seen.get(key)
+        if idx is not None:
+            prev = kept[idx][0]
+            try:
+                if not os.path.samestat(os.lstat(prev), os.lstat(spelling)):
+                    incomplete = True
+            except OSError:
+                incomplete = True
+            if _aliases_may_differ_under_excludes(prev, spelling, excludes, prune):
+                incomplete = True
+            if _fclones_order(spelling) < _fclones_order(prev):
+                kept[idx] = (spelling, key)
             continue
-        kept.append(s)
-    return kept
+        seen[key] = len(kept)
+        kept.append((spelling, key))
+    return kept, incomplete
+
+
+def _dir_ancestors(path: str, scope_dev: int) -> set[_DirId]:
+    """(dev, ino) of every ancestor directory of path on scope_dev, excluding
+    path itself. Uses stat on ancestors so symlinks above a scope (such as
+    /tmp -> /private/tmp) resolve to the real directory identity, and also
+    walks the /System/Volumes/Data alias (in either direction) when it names
+    the same directory so firmlinked scopes see their backing ancestors."""
+    ancestors: set[_DirId] = set()
+    abspath = os.path.abspath(path)
+    try:
+        self_st = os.lstat(abspath)
+        self_id: _DirId | None = (self_st.st_dev, self_st.st_ino)
+    except OSError:
+        self_id = None
+    for start in _firmlink_aliases(abspath):
+        cur = os.path.dirname(start)
+        while cur and cur != start:
+            try:
+                st = os.stat(cur)
+            except OSError:
+                break
+            if st.st_dev == scope_dev:
+                ancestors.add((st.st_dev, st.st_ino))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    if self_id is not None:
+        ancestors.discard(self_id)
+    return ancestors
 
 
 class Walk:
@@ -465,14 +662,20 @@ class Walk:
     def __init__(
         self, scopes: str | Sequence[str], min_size: int, excludes: Sequence[str]
     ) -> None:
-        self.scopes = _normalize_scopes(scopes)
+        self._excludes = list(excludes)
         self.min_size = max(1, min_size)
-        self.prune = _Prune(excludes)
-        self.might_exclude = _MightExclude(excludes)
-        self.scope_dev = os.lstat(self.scopes[0]).st_dev
-        # (dev, clone id, size) -> (inode, path) of the files sharing that stream.
-        self.clones: dict[tuple[int, int, int], list[tuple[int, str]]] = {}
+        self.prune = _Prune(self._excludes)
+        self.might_exclude = _MightExclude(self._excludes)
+        self._input_scopes, self.incomplete = _dedupe_scopes(
+            scopes, self._excludes, self.prune
+        )
+        self.scopes = [s for s, _id in self._input_scopes]
+        self.scope_dev = self._input_scopes[0][1][0]
+        # (dev, clone id, size) -> {inode: path} of the files sharing that stream;
+        # keying by inode ensures one file is recorded at most once.
+        self.clones: dict[tuple[int, int, int], dict[int, str]] = {}
         self.listed: dict[str, _Listed] = {}
+        self.opaque_dirs: set[_DirId] = set()
 
     def _candidate(self, path: str, e: Entry) -> bool:
         return (
@@ -490,6 +693,9 @@ class Walk:
         """Offer fclones its input through out, holding back the clone sets for
         sets()."""
         self._list_all(workers)
+        if self.incomplete:
+            self.clones.clear()
+            return
         withheld = {p for _size, files in self.sets() for p in files[1:]}
         scope_set = set(self.scopes)
         split: set[str] = set()
@@ -504,7 +710,7 @@ class Walk:
                     break
                 d = parent
         offered_clones = {
-            p for files in self.clones.values() for _ino, p in files
+            p for files in self.clones.values() for p in files.values()
         } - withheld
         stack: list[str] = []
         for scope in self.scopes:
@@ -533,19 +739,35 @@ class Walk:
         Directories are listed on worker threads, since listing waits on the disk
         and getattrlistbulk releases the GIL; the bookkeeping stays on this thread.
         Plain queues rather than futures: waiting on a set of futures rescans the
-        whole set, which is quadratic over a tree's directories."""
-        todo: queue.SimpleQueue[str | None] = queue.SimpleQueue()
-        done: queue.SimpleQueue[tuple[str, list[Entry] | OSError]] = queue.SimpleQueue()
+        whole set, which is quadratic over a tree's directories.
+
+        Scopes are walked in ancestor-first waves (by device and inode) so a
+        nested scope reached by its ancestor's walk is dropped, while one behind
+        an unlistable intermediate directory is kept as its own root."""
+        if self.incomplete:
+            return
+        ancestors = {
+            dir_id: _dir_ancestors(path, self.scope_dev)
+            for path, dir_id in self._input_scopes
+        }
+        scope_ids = {dir_id for _p, dir_id in self._input_scopes}
+        deps = {dir_id: anc & scope_ids for dir_id, anc in ancestors.items()}
+
+        todo: queue.SimpleQueue[tuple[str, _DirId] | None] = queue.SimpleQueue()
+        done: queue.SimpleQueue[tuple[str, _DirId, list[Entry] | OSError]] = (
+            queue.SimpleQueue()
+        )
 
         def lister() -> None:
             while True:
-                d = todo.get()
-                if d is None:
+                item = todo.get()
+                if item is None:
                     return
+                d, d_id = item
                 try:
-                    done.put((d, list_dir(d)))
+                    done.put((d, d_id, list_dir(d)))
                 except OSError as e:
-                    done.put((d, e))
+                    done.put((d, d_id, e))
 
         threads = [
             threading.Thread(target=lister, daemon=True) for _ in range(max(1, workers))
@@ -553,65 +775,228 @@ class Walk:
         for t in threads:
             t.start()
         try:
-            for s in self.scopes:
-                todo.put(s)
-            outstanding = len(self.scopes)
-            while outstanding:
-                d, listed = done.get()
-                outstanding -= 1
-                for sub in self._visit(d, listed):
-                    todo.put(sub)
+            remaining = list(self._input_scopes)
+            active_roots: list[str] = []
+            # Only track visited directory identities when multiple scopes can
+            # overlap; a single-scope walk has no sibling or nested scope to
+            # reconcile and avoids keeping a second index of every directory.
+            seen_dirs: dict[_DirId, str] | None = (
+                {} if len(self._input_scopes) > 1 else None
+            )
+            while remaining:
+                remaining_ids = {dir_id for _p, dir_id in remaining}
+                ready = [
+                    (p, dir_id)
+                    for p, dir_id in remaining
+                    if not (deps[dir_id] & remaining_ids)
+                ]
+                if not ready:
+                    ready = remaining
+                ready_ids = {dir_id for _p, dir_id in ready}
+                remaining = [
+                    (p, dir_id) for p, dir_id in remaining if dir_id not in ready_ids
+                ]
+                outstanding = 0
+                for path, dir_id in ready:
+                    if seen_dirs is not None:
+                        reached = seen_dirs.get(dir_id)
+                        if reached is None:
+                            reached = self._find_reached_via_parent(
+                                path, dir_id, seen_dirs
+                            )
+                            if reached is not None:
+                                seen_dirs[dir_id] = reached
+                        if reached is not None:
+                            eff_path = _fclones_spelling(path) or path
+                            eff_reached = _fclones_spelling(reached) or reached
+                            if _fclones_order(eff_path) < _fclones_order(
+                                eff_reached
+                            ) or _aliases_may_differ_under_excludes(
+                                eff_reached, eff_path, self._excludes, self.prune
+                            ):
+                                self.incomplete = True
+                                return
+                            continue
+                        # A nested scope inside a pruned --exclude directory was
+                        # intentionally skipped by its parent's walk (and fclones
+                        # excludes it too); do not reopen it as a new root.
+                        if deps[dir_id] and self.prune.matches_any(path):
+                            continue
+                        # An ancestor (or this scope) was handed whole to
+                        # fclones without listing it, so we cannot show whether
+                        # fclones will reach this scope on its own; fall back to
+                        # the plain scan.
+                        if (ancestors[dir_id] | {dir_id}) & self.opaque_dirs:
+                            self.incomplete = True
+                            return
+                        seen_dirs[dir_id] = path
+                    active_roots.append(path)
+                    todo.put((path, dir_id))
                     outstanding += 1
+                while outstanding:
+                    d, d_id, listed = done.get()
+                    outstanding -= 1
+                    for sub_path, sub_id in self._visit(d, d_id, listed, seen_dirs):
+                        todo.put((sub_path, sub_id))
+                        outstanding += 1
+                    if self.incomplete:
+                        return
+            # Re-check every kept root after all waves finish, in case a strict
+            # ancestor queued in the same wave became opaque during listing.
+            if seen_dirs is not None and self.opaque_dirs:
+                for _path, dir_id in self._input_scopes:
+                    if dir_id in seen_dirs and (ancestors[dir_id] & self.opaque_dirs):
+                        self.incomplete = True
+                        return
+            self.scopes = active_roots
         finally:
             for _ in threads:
                 todo.put(None)
 
-    def _visit(self, d: str, listed: "list[Entry] | OSError") -> list[str]:
+    def _find_reached_via_parent(
+        self, path: str, dir_id: _DirId, seen_dirs: dict[_DirId, str]
+    ) -> str | None:
+        """If dir_id was reached during an earlier wave under a different
+        getattrlistbulk inode (e.g. a firmlink entry whose bulk fileid differs
+        from lstat's target inode), find the reached path via its listed parent."""
+        for cand in _firmlink_aliases(os.path.abspath(path)):
+            parent_dir = os.path.dirname(cand)
+            base = os.path.basename(cand)
+            if not base or parent_dir == cand:
+                continue
+            try:
+                pst = os.stat(parent_dir)
+            except OSError:
+                continue
+            reached_parent = seen_dirs.get((pst.st_dev, pst.st_ino))
+            if reached_parent is None:
+                continue
+            listed = self.listed.get(reached_parent)
+            if listed is None:
+                continue
+            prefix = (
+                reached_parent
+                if reached_parent.endswith("/")
+                else reached_parent + "/"
+            )
+            base_cf = base.casefold()
+            for name in listed.subdirs:
+                if name != base and name.casefold() != base_cf:
+                    continue
+                sub_path = prefix + name
+                try:
+                    st = os.lstat(sub_path)
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) == dir_id:
+                    return sub_path
+        return None
+
+    def _mark_opaque(self, path: str, dir_id: _DirId) -> None:
+        """Record a directory as opaque under both its bulk entry id and its
+        lstat id, since a firmlink's getattrlistbulk id can differ from the
+        target directory id that lstat/stat reports."""
+        self.opaque_dirs.add(dir_id)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        self.opaque_dirs.add((st.st_dev, st.st_ino))
+
+    def _visit(
+        self,
+        d: str,
+        d_id: _DirId,
+        listed: "list[Entry] | OSError",
+        seen_dirs: dict[_DirId, str] | None,
+    ) -> list[tuple[str, _DirId]]:
         """Record one listed directory; return the subdirectories to list. A
         directory that cannot be listed, or holds a name a line of stdin cannot
         carry, is not recorded: nothing under it is withheld, so it is offered
         whole and fclones lists it (and reports why it cannot)."""
         if isinstance(listed, OSError):
+            # Only permission denials establish that fclones cannot list this
+            # directory either; any other error (e.g. EBADMSG decoding a bulk
+            # record) leaves fclones able to walk through it, so mark it opaque.
+            if seen_dirs is not None and listed.errno not in (
+                errno.EACCES,
+                errno.EPERM,
+            ):
+                self._mark_opaque(d, d_id)
             return []
         names = [_describable(e.name) for e in listed]
         if any(n is None for n in names):
+            if seen_dirs is not None:
+                self._mark_opaque(d, d_id)
             return []
         offer: list[str] = []
         subdirs: list[str] = []
-        to_list: list[str] = []
+        to_list: list[tuple[str, _DirId]] = []
         prefix = d if d.endswith("/") else d + "/"
         for e, name in zip(listed, names, strict=True):
             assert name is not None
             path = prefix + name
             if e.objtype is None:
+                # An untyped entry is offered to fclones directly; if it turns
+                # out to be a directory above a separately named scope, fclones
+                # could walk into it. Mark the entry itself opaque so unrelated
+                # siblings do not force a fallback, falling back to the parent
+                # only if the entry cannot be stat'd.
+                if seen_dirs is not None:
+                    if e.ino:
+                        self.opaque_dirs.add((e.dev, e.ino))
+                    try:
+                        st = os.lstat(path)
+                        self.opaque_dirs.add((st.st_dev, st.st_ino))
+                    except OSError:
+                        self._mark_opaque(d, d_id)
                 offer.append(name)  # unknown: fclones decides what it is
             elif e.objtype == VDIR:
                 if e.mounted_on or e.dev != self.scope_dev:
+                    if seen_dirs is not None and e.dev == self.scope_dev:
+                        # fclones --one-fs checks st_dev, not mount status, so
+                        # it can still traverse a same-device mountpoint; mark
+                        # it opaque for any nested scope beneath it.
+                        self._mark_opaque(path, (e.dev, e.ino))
                     continue  # --one-fs
                 if self.prune.matches(path):
                     continue
-                subdirs.append(name)
-                if not e.flags & SF_DATALESS:
-                    to_list.append(path)  # a dataless one is fclones' call, as before
+                sub_id = (e.dev, e.ino)
+                if seen_dirs is not None and sub_id in seen_dirs:
+                    # A separately queued root overlapped this walk (e.g. across
+                    # a firmlink boundary where lexical parents did not connect
+                    # them); fall back rather than risk double-scanning or
+                    # offering an unsplit ancestor over a withheld subtree.
+                    self.incomplete = True
+                    return []
+                if e.flags & SF_DATALESS:
+                    if seen_dirs is not None:
+                        self._mark_opaque(path, sub_id)
+                    subdirs.append(name)  # a dataless one is fclones' call, as before
+                else:
+                    if seen_dirs is not None:
+                        seen_dirs[sub_id] = path
+                    subdirs.append(name)
+                    to_list.append((path, sub_id))
             elif e.objtype == VREG:
                 if self._candidate(path, e):
                     assert e.clone_id is not None
-                    self.clones.setdefault((e.dev, e.clone_id, e.size), []).append(
-                        (e.ino, path)
-                    )
+                    bucket = self.clones.setdefault((e.dev, e.clone_id, e.size), {})
+                    if e.ino in bucket:
+                        # The same file was reached through two roots (an
+                        # overlap directory identity did not catch); fall back
+                        # rather than leave one root unsplit over a withheld
+                        # clone.
+                        self.incomplete = True
+                        return []
+                    bucket[e.ino] = path
                 else:
                     offer.append(name)
             # symlinks and special files: fclones skips them without -L/-S
         self.listed[d] = _Listed(offer, subdirs)
         return to_list
 
-    @staticmethod
-    def _fclones_order(path: str) -> tuple[int, list[str]]:
-        """Where fclones lists a path within a group. Its Path orders by parent
-        before name, so a shallower path sorts first and paths of one depth compare
-        component by component."""
-        parts = path.split("/")
-        return len(parts), parts
+    _fclones_order = staticmethod(_fclones_order)
 
     def sets(self) -> Iterator[tuple[int, list[str]]]:
         """(size, files) for each withheld set, in the order fclones lists a group;
@@ -621,7 +1006,7 @@ class Walk:
         on the prefilter."""
         for (_dev, _cid, size), files in self.clones.items():
             if len(files) >= 2:
-                yield size, sorted((p for _ino, p in files), key=self._fclones_order)
+                yield size, sorted(files.values(), key=self._fclones_order)
 
 
 # Glob syntax fclones accepts and _literal_chunks does not read as it does: an
@@ -691,6 +1076,12 @@ def main(argv: Sequence[str] | None = None, stdout: IO[str] = sys.stdout) -> int
 
     offered: list[str] = []
     walk.run(offered.append, args.workers or inspect_workers())
+    if walk.incomplete:
+        print(
+            "prefilter: cannot verify coverage of nested scopes; hashing every file",
+            file=sys.stderr,
+        )
+        return FALLBACK
     sets = list(walk.sets())
     if sets:
         stdout.writelines(p + "\n" for p in offered)

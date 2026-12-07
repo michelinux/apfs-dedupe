@@ -11,6 +11,7 @@ against real fclones, since fclones is what applies the patterns.
 Run by test/test.sh, as the invoking user.
 """
 
+import errno
 import json
 import mmap
 import os
@@ -527,6 +528,18 @@ def test_merge() -> None:
     check(
         "merge: the report's groups are not modified", groups[0] == [F("/c"), F("/r")]
     )
+    # If fclones already discovered a withheld path (e.g. an intermediate
+    # directory became readable between prefilter and fclones), merge_shared
+    # must not append that path a second time.
+    overlap_groups = [[F("/r"), F("/r2")]]
+    overlap_merged = engine.merge_shared(
+        overlap_groups, [[F("/r"), F("/r2"), F("/r3")]]
+    )
+    check(
+        "merge: a withheld path already in fclones' report is not duplicated",
+        overlap_merged == [[F("/r"), F("/r2"), F("/r3")]],
+        str(overlap_merged),
+    )
 
 
 def test_multi_scope(root: Path) -> None:
@@ -573,6 +586,517 @@ def test_multi_scope(root: Path) -> None:
         not sets2 and offered2 == [str(d / "a")],
         f"sets={sets2} offered={offered2}",
     )
+
+    # A nested scope behind an enterable-but-unlistable (0111) directory is not
+    # reached by walking its parent, so the prefilter must keep it as its own
+    # root regardless of argument order.
+    nested = d / "nested"
+    gate = nested / "gate"
+    child = gate / "child"
+    child.mkdir(parents=True)
+    (nested / "c1").write_bytes(os.urandom(65536))
+    clone(nested / "c1", nested / "c2")
+    (child / "plain").write_bytes(b"child-plain")
+    (child / "k1").write_bytes(os.urandom(65536))
+    clone(child / "k1", child / "k2")
+    os.chmod(gate, 0o111)
+    try:
+        for order_label, scope_pair in (
+            ("parent-first", [str(nested), str(child)]),
+            ("child-first", [str(child), str(nested)]),
+        ):
+            wn = prefilter.Walk(scope_pair, 1, [])
+            offered_n: list[str] = []
+            wn.run(offered_n.append, 2)
+            sets_n = sorted(sorted(files) for _size, files in wn.sets())
+            want_sets = sorted(
+                [
+                    sorted([str(nested / "c1"), str(nested / "c2")]),
+                    sorted([str(child / "k1"), str(child / "k2")]),
+                ]
+            )
+            check(
+                f"multi-scope: nested scope behind unlistable dir is scanned ({order_label})",
+                not wn.incomplete
+                and sets_n == want_sets
+                and str(child / "plain") in offered_n
+                and str(child / "k1") in offered_n
+                and str(child / "k2") not in offered_n,
+                f"incomplete={wn.incomplete} sets={sets_n} offered={offered_n}",
+            )
+    finally:
+        os.chmod(gate, 0o700)
+
+    # A nested scope inside an excluded directory pruned by its parent walk must
+    # not be reopened as a separate root (e.g. --scope ~/Library --scope
+    # ~/Library/CloudStorage/Provider under default cloud excludes).
+    ex_parent = d / "ex-parent"
+    ex_nested = ex_parent / "CloudStorage" / "Provider"
+    ex_nested.mkdir(parents=True)
+    (ex_nested / "f1").write_bytes(os.urandom(65536))
+    clone(ex_nested / "f1", ex_nested / "f2")
+    wex = prefilter.Walk([str(ex_parent), str(ex_nested)], 1, ["**/CloudStorage/**"])
+    offered_ex: list[str] = []
+    wex.run(offered_ex.append, 2)
+    check(
+        "multi-scope: nested scope under pruned --exclude is not reopened",
+        not wex.incomplete
+        and not list(wex.sets())
+        and offered_ex == [str(ex_parent)],
+        f"incomplete={wex.incomplete} sets={list(wex.sets())} offered={offered_ex}",
+    )
+
+    # When an intermediate directory is handed whole to fclones without listing
+    # (e.g. it holds a newline-named sibling), the prefilter cannot tell whether
+    # fclones will reach the nested scope and must fall back to the plain scan.
+    opaque = d / "opaque"
+    odd = opaque / "odd"
+    odd_sub = odd / "sub"
+    odd_sub.mkdir(parents=True)
+    (odd / "nl\nname").write_bytes(b"odd")
+    (odd_sub / "x").write_bytes(os.urandom(65536))
+    clone(odd_sub / "x", odd_sub / "y")
+    wo = prefilter.Walk([str(opaque), str(odd_sub)], 1, [])
+    offered_o: list[str] = []
+    wo.run(offered_o.append, 2)
+    check(
+        "multi-scope: nested scope behind opaque dir triggers plain-scan fallback",
+        wo.incomplete and not list(wo.sets()) and not offered_o,
+        f"incomplete={wo.incomplete} sets={list(wo.sets())} offered={offered_o}",
+    )
+
+    # One directory named two ways (firmlink alias, or different case on a
+    # case-insensitive volume) must collapse by (dev, ino) so files are recorded
+    # once and never form a clone set with themselves.
+    alias = d / "AliasDir"
+    inner = alias / "inner"
+    inner.mkdir(parents=True)
+    (alias / "solo").write_bytes(os.urandom(65536))
+    clone(alias / "solo", d / "outside" / "alias-twin")
+    (inner / "p1").write_bytes(os.urandom(65536))
+    clone(inner / "p1", inner / "p2")
+
+    data_alias = "/System/Volumes/Data" + str(alias)
+    if os.path.exists(data_alias) and os.path.samestat(
+        os.lstat(alias), os.lstat(data_alias)
+    ):
+        # Keep the spelling fclones sorts first regardless of argument order,
+        # so an independent copy in a sibling scope cannot become canonical
+        # ahead of the existing clones when the longer firmlink spelling comes
+        # first.
+        for order_label, scope_pair in (
+            ("short-first", [str(alias), data_alias]),
+            ("long-first", [data_alias, str(alias)]),
+        ):
+            wf = prefilter.Walk(scope_pair, 1, [])
+            offered_f: list[str] = []
+            wf.run(offered_f.append, 2)
+            sets_f = [files for _size, files in wf.sets()]
+            check(
+                f"multi-scope: firmlink alias collapses to fclones-first spelling ({order_label})",
+                sets_f == [[str(inner / "p1"), str(inner / "p2")]],
+                f"sets={sets_f} offered={offered_f}",
+            )
+        # Nested scope where the explicit child spelling sorts earlier than the
+        # parent's firmlink spelling: fall back so fclones keeps its canonical
+        # order; when the parent has the shorter spelling, collapse cleanly.
+        wf2 = prefilter.Walk([str(inner), data_alias], 1, [])
+        offered_f2: list[str] = []
+        wf2.run(offered_f2.append, 2)
+        check(
+            "multi-scope: nested scope sorting earlier than firmlink ancestor falls back",
+            wf2.incomplete and not list(wf2.sets()) and not offered_f2,
+            f"incomplete={wf2.incomplete} sets={list(wf2.sets())} offered={offered_f2}",
+        )
+        wf2b = prefilter.Walk([data_alias + "/inner", str(alias)], 1, [])
+        offered_f2b: list[str] = []
+        wf2b.run(offered_f2b.append, 2)
+        sets_f2b = [files for _size, files in wf2b.sets()]
+        check(
+            "multi-scope: longer firmlink nested scope collapses into shorter parent",
+            not wf2b.incomplete
+            and sets_f2b == [[str(inner / "p1"), str(inner / "p2")]],
+            f"incomplete={wf2b.incomplete} sets={sets_f2b} offered={offered_f2b}",
+        )
+
+        # An --exclude that matches only one firmlink spelling must fall back to
+        # the plain scan rather than drop the non-excluded spelling, while an
+        # unrelated default-style exclude still collapses cleanly.
+        wf3 = prefilter.Walk([data_alias, str(alias)], 1, [data_alias + "/**"])
+        offered_f3: list[str] = []
+        wf3.run(offered_f3.append, 2)
+        check(
+            "multi-scope: firmlink alias with distinguishing --exclude falls back",
+            wf3.incomplete and not list(wf3.sets()) and not offered_f3,
+            f"incomplete={wf3.incomplete} sets={list(wf3.sets())} offered={offered_f3}",
+        )
+        wf4 = prefilter.Walk([data_alias, str(alias)], 1, ["**/.Trash/**"])
+        offered_f4: list[str] = []
+        wf4.run(offered_f4.append, 2)
+        check(
+            "multi-scope: firmlink alias with unrelated default --exclude still collapses",
+            not wf4.incomplete
+            and [files for _size, files in wf4.sets()]
+            == [[str(inner / "p1"), str(inner / "p2")]],
+            f"incomplete={wf4.incomplete} sets={list(wf4.sets())}",
+        )
+        # An embedded "**" inside a segment crosses "/" in fclones, so it can
+        # distinguish firmlink spellings even though _Prune accepts the pattern.
+        wf5 = prefilter.Walk([data_alias, str(alias)], 1, ["**/System**private/**"])
+        offered_f5: list[str] = []
+        wf5.run(offered_f5.append, 2)
+        check(
+            "multi-scope: firmlink alias with embedded ** --exclude falls back",
+            wf5.incomplete and not list(wf5.sets()) and not offered_f5,
+            f"incomplete={wf5.incomplete} sets={list(wf5.sets())} offered={offered_f5}",
+        )
+        # A single correctly cased Data-volume scope with an ordinary exclude
+        # must stay prefiltered rather than falling back due to F_GETPATH
+        # stripping /System/Volumes/Data.
+        wf6 = prefilter.Walk([data_alias], 1, ["*.log"])
+        offered_f6: list[str] = []
+        wf6.run(offered_f6.append, 2)
+        check(
+            "multi-scope: single Data-volume scope with ordinary --exclude stays prefiltered",
+            not wf6.incomplete
+            and [files for _size, files in wf6.sets()]
+            == [[data_alias + "/inner/p1", data_alias + "/inner/p2"]],
+            f"incomplete={wf6.incomplete} sets={list(wf6.sets())}",
+        )
+        # A differently cased /SYSTEM/VOLUMES/DATA prefix is normalized to
+        # /System/Volumes/Data/... (matching fclones), so --exclude '**/System/**'
+        # withholds nothing from it.
+        upper_data_alias = "/SYSTEM/VOLUMES/DATA" + str(alias)
+        if os.path.exists(upper_data_alias) and os.path.samestat(
+            os.lstat(alias), os.lstat(upper_data_alias)
+        ):
+            wf7 = prefilter.Walk([upper_data_alias], 1, ["**/System/**"])
+            offered_f7: list[str] = []
+            wf7.run(offered_f7.append, 2)
+            check(
+                "multi-scope: differently cased Data-volume prefix honors System --exclude",
+                not list(wf7.sets()),
+                f"incomplete={wf7.incomplete} sets={list(wf7.sets())} offered={offered_f7}",
+            )
+        # A leading double slash (which macOS pwd -P preserves) must still keep
+        # the Data-volume prefix so --exclude '**/System/**' is honored.
+        wf8 = prefilter.Walk(["/" + data_alias], 1, ["**/System/**"])
+        offered_f8: list[str] = []
+        wf8.run(offered_f8.append, 2)
+        check(
+            "multi-scope: double-slash Data-volume prefix honors System --exclude",
+            not list(wf8.sets()),
+            f"incomplete={wf8.incomplete} sets={list(wf8.sets())} offered={offered_f8}",
+        )
+
+    # A non-permission list_dir failure (e.g. EBADMSG decoding a bulk record)
+    # does not prove fclones cannot walk that directory, so a nested scope
+    # beneath it must trigger fallback rather than risk overlap.
+    orig_list_dir = prefilter.list_dir
+
+    def _ebadmsg_on_gate(path: str) -> list[prefilter.Entry]:
+        if path == str(gate):
+            raise OSError(errno.EBADMSG, "bad msg", path)
+        return orig_list_dir(path)
+
+    prefilter.list_dir = _ebadmsg_on_gate
+    try:
+        web = prefilter.Walk([str(nested), str(child)], 1, [])
+        offered_eb: list[str] = []
+        web.run(offered_eb.append, 2)
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: non-permission bulk error on intermediate dir triggers fallback",
+        web.incomplete and not list(web.sets()) and not offered_eb,
+        f"incomplete={web.incomplete} sets={list(web.sets())} offered={offered_eb}",
+    )
+
+    # An untyped entry (objtype is None) is handed to fclones directly, so a
+    # nested scope below that parent must trigger fallback rather than risk
+    # fclones walking into the nested scope while clones are withheld there.
+    def _untyped_gate_entry(path: str) -> list[prefilter.Entry]:
+        entries = orig_list_dir(path)
+        if path == str(nested):
+            return [
+                e._replace(objtype=None) if e.name == b"gate" else e for e in entries
+            ]
+        return entries
+
+    prefilter.list_dir = _untyped_gate_entry
+    try:
+        wu = prefilter.Walk([str(nested), str(child)], 1, [])
+        offered_u: list[str] = []
+        wu.run(offered_u.append, 2)
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: untyped intermediate entry triggers fallback for nested scope",
+        wu.incomplete and not list(wu.sets()) and not offered_u,
+        f"incomplete={wu.incomplete} sets={list(wu.sets())} offered={offered_u}",
+    )
+
+    # An untyped sibling that is NOT an ancestor of the nested scope must not
+    # disable prefiltering for a reachable nested scope.
+    def _untyped_sibling_entry(path: str) -> list[prefilter.Entry]:
+        entries = orig_list_dir(path)
+        if path == str(alias):
+            return [
+                e._replace(objtype=None) if e.name == b"solo" else e for e in entries
+            ]
+        return entries
+
+    prefilter.list_dir = _untyped_sibling_entry
+    try:
+        wus = prefilter.Walk([str(alias), str(inner)], 1, [])
+        offered_us: list[str] = []
+        wus.run(offered_us.append, 2)
+        sets_us = [files for _size, files in wus.sets()]
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: untyped unrelated sibling does not disable prefiltering",
+        not wus.incomplete and sets_us == [[str(inner / "p1"), str(inner / "p2")]],
+        f"incomplete={wus.incomplete} sets={sets_us} offered={offered_us}",
+    )
+
+    # At a firmlink boundary, getattrlistbulk can report a different inode than
+    # lstat does for the same directory. Marking an opaque directory under both
+    # IDs ensures a nested scope beneath it still triggers fallback.
+    def _firmlink_id_on_odd(path: str) -> list[prefilter.Entry]:
+        entries = orig_list_dir(path)
+        if path == str(opaque):
+            return [
+                e._replace(ino=e.ino + 999_999) if e.name == b"odd" else e
+                for e in entries
+            ]
+        return entries
+
+    prefilter.list_dir = _firmlink_id_on_odd
+    try:
+        wfm = prefilter.Walk([str(opaque), str(odd_sub)], 1, [])
+        offered_fm: list[str] = []
+        wfm.run(offered_fm.append, 2)
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: opaque dir with mismatched bulk vs lstat id triggers fallback",
+        wfm.incomplete and not list(wfm.sets()) and not offered_fm,
+        f"incomplete={wfm.incomplete} sets={list(wfm.sets())} offered={offered_fm}",
+    )
+
+    # Same bulk-vs-lstat mismatch when the nested scope itself is reachable
+    # (not opaque): the parent's walk already reached it, so it must not be
+    # kept as a second root (which would offer the parent whole while
+    # withholding clones from the child).
+    def _firmlink_id_on_inner(path: str) -> list[prefilter.Entry]:
+        entries = orig_list_dir(path)
+        if path == str(alias):
+            return [
+                e._replace(ino=e.ino + 999_999) if e.name == b"inner" else e
+                for e in entries
+            ]
+        return entries
+
+    prefilter.list_dir = _firmlink_id_on_inner
+    try:
+        wfm2 = prefilter.Walk([str(alias), str(inner)], 1, [])
+        offered_fm2: list[str] = []
+        wfm2.run(offered_fm2.append, 2)
+        sets_fm2 = [files for _size, files in wfm2.sets()]
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: reachable nested scope with mismatched bulk vs lstat id collapses",
+        not wfm2.incomplete
+        and wfm2.scopes == [str(alias)]
+        and sets_fm2 == [[str(inner / "p1"), str(inner / "p2")]]
+        and str(alias) not in offered_fm2
+        and str(inner / "p2") not in offered_fm2,
+        f"incomplete={wfm2.incomplete} scopes={wfm2.scopes} sets={sets_fm2} offered={offered_fm2}",
+    )
+
+    # A same-device directory with mounted_on=True is skipped by the prefilter
+    # but traversed by fclones --one-fs, so a nested scope beneath it must
+    # trigger fallback rather than risk double-counting.
+    def _mounted_on_gate(path: str) -> list[prefilter.Entry]:
+        entries = orig_list_dir(path)
+        if path == str(nested):
+            return [
+                e._replace(mounted_on=True) if e.name == b"gate" else e
+                for e in entries
+            ]
+        return entries
+
+    prefilter.list_dir = _mounted_on_gate
+    try:
+        wmnt = prefilter.Walk([str(nested), str(child)], 1, [])
+        offered_mnt: list[str] = []
+        wmnt.run(offered_mnt.append, 2)
+    finally:
+        prefilter.list_dir = orig_list_dir
+    check(
+        "multi-scope: same-device mounted_on intermediate dir triggers fallback",
+        wmnt.incomplete and not list(wmnt.sets()) and not offered_mnt,
+        f"incomplete={wmnt.incomplete} sets={list(wmnt.sets())} offered={offered_mnt}",
+    )
+
+    # A firmlinked scope like /usr/local must see its backing Data-volume parent
+    # (/System/Volumes/Data/usr) in _dir_ancestors so an opaque parent cannot
+    # race with it in the same wave.
+    if os.path.isdir("/usr/local") and os.path.isdir("/System/Volumes/Data/usr"):
+        st_data_usr = os.lstat("/System/Volumes/Data/usr")
+        st_usr_local = os.lstat("/usr/local")
+        anc_local = prefilter._dir_ancestors(  # pyright: ignore[reportPrivateUsage]
+            "/usr/local", st_usr_local.st_dev
+        )
+        check(
+            "multi-scope: firmlinked scope sees its backing Data-volume ancestor",
+            (st_data_usr.st_dev, st_data_usr.st_ino) in anc_local,
+            f"want={(st_data_usr.st_dev, st_data_usr.st_ino)} in {anc_local}",
+        )
+
+    lower_alias = str(d / "aliasdir")
+    if os.path.exists(lower_alias) and os.path.samestat(
+        os.lstat(alias), os.lstat(lower_alias)
+    ):
+        wc = prefilter.Walk([str(alias), lower_alias], 1, [])
+        offered_c: list[str] = []
+        wc.run(offered_c.append, 2)
+        sets_c = [files for _size, files in wc.sets()]
+        check(
+            "multi-scope: case-insensitive alias of same directory collapses by (dev, ino)",
+            sets_c == [[str(inner / "p1"), str(inner / "p2")]],
+            f"sets={sets_c} offered={offered_c}",
+        )
+        wc2 = prefilter.Walk([lower_alias + "/inner", str(alias)], 1, [])
+        offered_c2: list[str] = []
+        wc2.run(offered_c2.append, 2)
+        sets_c2 = [files for _size, files in wc2.sets()]
+        check(
+            "multi-scope: nested scope with different case collapses into parent",
+            sets_c2 == [[str(inner / "p1"), str(inner / "p2")]],
+            f"sets={sets_c2} offered={offered_c2}",
+        )
+        # Nested scope spelled in uppercase (which sorts before lowercase in
+        # ASCII) still collapses into its parent because fclones normalizes
+        # both to the on-disk casing.
+        wc2b = prefilter.Walk([str(alias), str(alias / "INNER")], 1, [])
+        offered_c2b: list[str] = []
+        wc2b.run(offered_c2b.append, 2)
+        sets_c2b = [files for _size, files in wc2b.sets()]
+        check(
+            "multi-scope: uppercase nested scope collapses into parent (fclones normalizes case)",
+            not wc2b.incomplete
+            and sets_c2b == [[str(inner / "p1"), str(inner / "p2")]],
+            f"incomplete={wc2b.incomplete} sets={sets_c2b} offered={offered_c2b}",
+        )
+        # Parent passed with non-canonical casing still emits the on-disk casing
+        # that fclones reports, so merge_shared() joins representatives cleanly.
+        wc2c = prefilter.Walk([lower_alias, str(inner)], 1, [])
+        offered_c2c: list[str] = []
+        wc2c.run(offered_c2c.append, 2)
+        sets_c2c = [files for _size, files in wc2c.sets()]
+        check(
+            "multi-scope: differently cased parent emits on-disk case for shared report",
+            not wc2c.incomplete
+            and sets_c2c == [[str(inner / "p1"), str(inner / "p2")]],
+            f"incomplete={wc2c.incomplete} sets={sets_c2c} offered={offered_c2c}",
+        )
+        # Case-only scope aliases normalize to on-disk case (matching fclones):
+        # an ordinary exclude like *.log keeps prefiltering active, while an
+        # exclude matching the on-disk case withholds nothing.
+        wc3 = prefilter.Walk([str(alias), lower_alias], 1, ["*.log"])
+        offered_c3: list[str] = []
+        wc3.run(offered_c3.append, 2)
+        check(
+            "multi-scope: case-only scope alias with ordinary --exclude stays prefiltered",
+            not wc3.incomplete
+            and [files for _size, files in wc3.sets()]
+            == [[str(inner / "p1"), str(inner / "p2")]],
+            f"incomplete={wc3.incomplete} sets={list(wc3.sets())} offered={offered_c3}",
+        )
+        wc4 = prefilter.Walk([lower_alias], 1, ["**/AliasDir/**"])
+        offered_c4: list[str] = []
+        wc4.run(offered_c4.append, 2)
+        check(
+            "multi-scope: differently cased scope honors on-disk case --exclude",
+            not list(wc4.sets()),
+            f"incomplete={wc4.incomplete} sets={list(wc4.sets())} offered={offered_c4}",
+        )
+        # Pin against real fclones that a differently cased scope with *.log
+        # reports the on-disk casing and keeps the files.
+        fc_lower = json.loads(
+            subprocess.run(
+                [
+                    "fclones",
+                    "group",
+                    "--no-ignore",
+                    "--hidden",
+                    "--min",
+                    "1",
+                    "--exclude",
+                    "*.log",
+                    "--format",
+                    "json",
+                    lower_alias,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )["groups"]
+        check(
+            "multi-scope: real fclones reports on-disk case for differently cased scope",
+            [g["files"] for g in fc_lower]
+            == [[str(inner / "p1"), str(inner / "p2")]],
+            str(fc_lower),
+        )
+
+    # A scope with a symlink in an ancestor component must never be rewritten
+    # to the symlink target (preserving the apply engine's O_NOFOLLOW_ANY guard).
+    sym_target = d / "sym-target" / "leaf"
+    sym_target.mkdir(parents=True)
+    sym_link = d / "sym-link"
+    os.symlink(d / "sym-target", sym_link)
+    check(
+        "multi-scope: _fclones_spelling refuses a scope with an ancestor symlink",
+        prefilter._fclones_spelling(  # pyright: ignore[reportPrivateUsage]
+            str(sym_link / "leaf")
+        )
+        is None,
+    )
+
+    # Filesystem root must never list itself as its own ancestor.
+    st_root = os.lstat("/")
+    anc_root = prefilter._dir_ancestors(  # pyright: ignore[reportPrivateUsage]
+        "/", st_root.st_dev
+    )
+    check(
+        "multi-scope: filesystem root is not in its own ancestor set",
+        (st_root.st_dev, st_root.st_ino) not in anc_root,
+        str(anc_root),
+    )
+
+    # When two separately queued roots overlap during the walk (e.g. across a
+    # firmlink boundary where lexical parents do not connect them), fall back to
+    # the plain scan rather than silently dropping the colliding directory edge.
+    orig_ancestors = prefilter._dir_ancestors  # pyright: ignore[reportPrivateUsage]
+    prefilter._dir_ancestors = (  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+        lambda _path, _dev: set()
+    )
+    try:
+        wcol = prefilter.Walk([str(alias), str(inner)], 1, [])
+        offered_col: list[str] = []
+        wcol.run(offered_col.append, 2)
+    finally:
+        prefilter._dir_ancestors = orig_ancestors  # pyright: ignore[reportPrivateUsage]
+    check(
+        "multi-scope: overlapping roots without lexical ancestry trigger fallback",
+        wcol.incomplete and not list(wcol.sets()) and not offered_col,
+        f"incomplete={wcol.incomplete} sets={list(wcol.sets())} offered={offered_col}",
+    )
+
     check(
         "multi-scope: check refuses scopes on different volumes",
         prefilter.check([str(d / "a"), "/dev"], "1", []) is not None,

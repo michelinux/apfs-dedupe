@@ -461,20 +461,40 @@ class _Listed(NamedTuple):
 
 
 def _scope_spelling(path: str, st: os.stat_result) -> str:
-    # merge_shared joins by path. Like fclones, use Darwin realpath's on-disk
-    # case, but never redirect a scope through a symlink or to another inode.
+    # The wrapper resolves symlinks with pwd -P. Match the on-disk case
+    # fclones reports so merge_shared can join paths by name.
     buf = ctypes.create_string_buffer(1024)  # Darwin PATH_MAX
     raw = _lib.realpath(os.fsencode(path), buf)
     if raw:
         real = _describable(raw)
-        if (
-            real
-            and real != path
-            and _fold(real) == _fold(path)
-            and os.path.samestat(st, os.lstat(real))
-        ):
-            return real
+        if real and real != path and _fold(real) == _fold(path):
+            try:
+                if os.path.samestat(st, os.lstat(real)):
+                    return real
+            except OSError:
+                pass  # The scope changed while resolving its spelling.
     return path
+
+
+def _aliased_parent(path: str, roots: dict[tuple[int, int], str]) -> str | None:
+    """Find a requested ancestor spelled differently, even through a directory
+    the bulk walk cannot list. Return the equivalent path under that root."""
+    # Use the outermost ancestor for every descendant, independently of
+    # argument order, even when intermediate scopes use other spellings.
+    candidate = path
+    parent = os.path.dirname(path)
+    while parent and parent != path:
+        # A symlink in an intermediate component is already followed when
+        # looking up the named scope. Compare the resolved parent as well.
+        st = os.stat(parent)
+        root = roots.get((st.st_dev, st.st_ino))
+        if root is not None:
+            candidate = os.path.join(root, os.path.relpath(path, parent))
+        above = os.path.dirname(parent)
+        if above == parent:
+            break
+        parent = above
+    return candidate if candidate != path else None
 
 
 class Walk:
@@ -508,19 +528,45 @@ class Walk:
         self.overlap = len(paths) != len(roots) and self.prune.may_distinguish(
             [*paths, *roots.values()], excludes
         )
+        # A retry behind a permission denial can overlap an independent
+        # alias before either worker sees the other. Resolve nesting first.
+        if len(roots) > 1 and not self.overlap:
+            try:
+                for key, path in roots.items():
+                    alias = _aliased_parent(path, roots)
+                    if alias is None:
+                        continue
+                    st = os.lstat(alias)
+                    if (st.st_dev, st.st_ino) != key or self.prune.may_distinguish(
+                        [path, alias], excludes
+                    ):
+                        self.overlap = True
+                        break
+                    roots[key] = alias
+            except OSError:
+                self.overlap = True
         self.requested = paths if self.overlap else list(roots.values())
-        self.scopes: list[str] = []
-        self.root_ids: set[tuple[int, int]] = set()
-        for identity, path in sorted(roots.items(), key=lambda item: len(item[1])):
-            if not any(p == "/" or path.startswith(p + "/") for p in self.scopes):
-                self.scopes.append(path)
-                self.root_ids.add(identity)
+        self.ordered = sorted(self.requested, key=len)
+        self.scopes = self._outermost("")
+        self.root_ids = {key for key, path in roots.items() if path in self.scopes}
         self.min_size = max(1, min_size)
         self.might_exclude = _MightExclude(excludes)
         self.scope_dev = os.lstat(self.scopes[0]).st_dev
         # (dev, clone id, size) -> (inode, path) of the files sharing that stream.
         self.clones: dict[tuple[int, int, int], list[tuple[int, str]]] = {}
         self.listed: dict[str, _Listed] = {}
+        self.delegated: set[str] = set()
+
+    def _outermost(self, prefix: str) -> list[str]:
+        kept: list[str] = []
+        for path in self.ordered:
+            if (
+                path.startswith(prefix)
+                and path != prefix
+                and not any(path.startswith(root.rstrip("/") + "/") for root in kept)
+            ):
+                kept.append(path)
+        return kept
 
     def _candidate(self, path: str, e: Entry) -> bool:
         return (
@@ -541,7 +587,10 @@ class Walk:
             self._list_all(workers)
         # A searchable but unreadable ancestor can hide a named descendant.
         # Withhold nothing so the shell passes every original root to fclones.
-        if self.overlap or any(path not in self.listed for path in self.requested):
+        if self.overlap or any(
+            path not in self.listed and path not in self.delegated
+            for path in self.requested
+        ):
             self.clones.clear()
             for path in self.requested:
                 out(path)
@@ -630,18 +679,28 @@ class Walk:
         if isinstance(listed, OSError):
             # fclones cannot descend through a permission denial either.
             # Queue the nearest explicit descendants as independent roots.
-            # Other errors may be specific to the bulk listing API.
+            # Other errors (including EPERM) may be specific to this
+            # process or the bulk listing API. Fall back if coverage is lost.
             retry: list[str] = []
             if listed.errno == errno.EACCES:
-                for path in sorted(self.requested, key=len):
-                    if path.startswith(d + "/") and not any(
-                        path.startswith(root + "/") for root in retry
-                    ):
-                        retry.append(path)
+                retry = self._outermost(d.rstrip("/") + "/")
                 self.scopes.extend(retry)
             return retry
         names = [_describable(e.name) for e in listed]
         if any(n is None for n in names):
+            # fclones gets this entire directory. We saw its direct children,
+            # so an unrelated newline in a sibling does not require passing
+            # those roots again. Deeper descendants still need proof.
+            self.delegated.add(d)
+            for e, name in zip(listed, names, strict=True):
+                if name is not None and e.objtype == VDIR and e.dev == self.scope_dev:
+                    child = os.path.join(d, name)
+                    if (
+                        child in self.requested
+                        and not e.mounted_on
+                        and not e.flags & SF_DATALESS
+                    ):
+                        self.delegated.add(child)
             return []
         offer: list[str] = []
         subdirs: list[str] = []
@@ -764,10 +823,9 @@ def main(argv: Sequence[str] | None = None, stdout: IO[str] = sys.stdout) -> int
     offered: list[str] = []
     walk.run(offered.append, args.workers or inspect_workers())
     sets = list(walk.sets())
-    if sets or len(walk.requested) < len(args.scope):
-        # Even without clones, passing the original argv would scan aliases
-        # twice. Preserve explicit nested roots when doing a plain scan.
-        stdout.writelines(p + "\n" for p in (offered if sets else walk.requested))
+    if sets or len(offered) < len(args.scope):
+        # Even without clones, passing the original argv would repeat subtrees.
+        stdout.writelines(p + "\n" for p in offered)
         stdout.flush()
     report = {
         "withheld": sum(len(files) - 1 for _size, files in sets),

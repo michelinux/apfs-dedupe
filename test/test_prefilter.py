@@ -609,16 +609,22 @@ def test_multi_scope(root: Path) -> None:
         not list(w4.sets()) and offered4 == scopes,
     )
 
-    # The parent walk reaches sub under a different name. The pair in b
-    # would otherwise enable stdin and solo would be its own duplicate.
+    # Direct Walk callers can supply a symlink in an intermediate component.
+    # Even if the parent is handed whole to fclones, do not offer sub twice.
     aliased = [parent, alias, str(d / "b")]
-    w5 = prefilter.Walk(aliased, 1, [])
-    offered5: list[str] = []
-    w5.run(offered5.append, 2)
-    check(
-        "multi-scope: a nested alias restores the plain scan",
-        not list(w5.sets()) and offered5 == aliased,
-    )
+    for delegated in (False, True):
+        if delegated:
+            (d / "a" / "odd\nname").touch()
+        w5 = prefilter.Walk(aliased, 1, [])
+        offered5: list[str] = []
+        w5.run(offered5.append, 2)
+        check(
+            f"multi-scope: nested alias covered once (delegated={delegated})",
+            parent in offered5
+            and alias not in offered5
+            and sub not in offered5
+            and all("solo" not in p for _, group in w5.sets() for p in group),
+        )
 
     # Only the second spelling survives the exclude. Dropping it would
     # hide solo when the clone pair in b enables stdin.
@@ -646,12 +652,9 @@ def test_multi_scope(root: Path) -> None:
     # A plain scan can return both names as duplicates of a third file.
     copy = d / "b" / "copy"
     copy.write_bytes((d / "a" / "sub" / "solo").read_bytes())
+    destinations = [engine.FullPath(sub + "/solo"), engine.FullPath(alias + "/solo")]
     for source, shared in [(copy, False), (d / "outside" / "twin", True)]:
-        paths = [
-            engine.FullPath(str(source)),
-            engine.FullPath(sub + "/solo"),
-            engine.FullPath(alias + "/solo"),
-        ]
+        paths = [engine.FullPath(str(source)), *destinations]
         result = engine.dedupe_group(
             paths,
             [engine._inspect(p) for p in paths],
@@ -663,6 +666,18 @@ def test_multi_scope(root: Path) -> None:
             f"multi-scope: count an aliased destination once (shared={shared})",
             (result.cloned, result.already_shared) == (int(not shared), int(shared)),
         )
+
+    os.link(d / "a" / "sub" / "solo", d / "outside" / "link")
+    paths = [
+        engine.FullPath(str(copy)),
+        *destinations,
+        engine.FullPath(str(d / "outside" / "link")),
+    ]
+    skips = engine._Skips(lambda _: None, False)
+    engine.dedupe_group(
+        paths, [engine._inspect(p) for p in paths], None, skips, lambda _: None
+    )
+    check("multi-scope: one skip per hard-linked destination inode", skips.total() == 1)
 
     check(
         "multi-scope: check refuses scopes on different volumes",

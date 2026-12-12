@@ -342,8 +342,8 @@ and only the directories on the way to a withheld file are split into their file
 and subdirectories. Each path `fclones` reads on `--stdin` costs it two `stat`
 calls on one thread, so a list of every file was slower than the hashing it saved
 (about a minute for a million paths). When nothing is withheld the prefilter
-normally writes no list. If multiple scopes name the same directory and the
-exclusions allow one spelling, it sends the distinct roots on stdin so
+normally writes no list. When it verifies that a scope is covered by another
+and exclusions allow it, it sends only the necessary roots on stdin so
 `fclones` counts each directory once. A named descendant behind a directory
 that denies listing is scanned as a separate root. If coverage is uncertain,
 the original scopes go to `fclones` for a plain scan.

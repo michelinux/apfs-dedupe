@@ -1434,6 +1434,46 @@ case "$rc:$nested" in
     *) fail "multi-scope: nested scan failed (rc=$rc, got: $nested)" ;;
 esac
 
+# No clone sets are needed to collapse a covered subtree.
+d="$WORK/multi-scope-overlap"
+mkdir -p "$d/top/sub/mid" "$d/outside"
+printf 'one' >"$d/top/a"
+printf 'two' >"$d/top/sub/mid/m1"
+cp "$d/top/sub/mid/m1" "$d/top/sub/mid/m2"
+for extra in "" "$d/top"; do
+    dry=$("$SCRIPT" --scope "$d/top" --scope "$d/top/sub" ${extra:+--scope "$extra"} --min 1 2>/dev/null)
+    case "$dry" in
+        *"scanned: 3 files"*) pass "multi-scope: no double scan without withheld clones" ;;
+        *) fail "multi-scope: repeated subtree (got: $dry)" ;;
+    esac
+done
+if [ "/System/Volumes/Data$d/top" -ef "$d/top" ]; then
+    # fclones can walk past an entry that cannot be sent on stdin.
+    printf 'odd' >"$d/top/sub/bad
+name"
+    cp -c "$d/top/sub/mid/m1" "$d/top/sub/mid/twin"
+    dry=$("$SCRIPT" --scope "$d/top" --scope "/System/Volumes/Data$d/top/sub/mid" --min 1 2>/dev/null)
+    case "$dry" in
+        *"not re-hashed:"*) fail "multi-scope: withheld files inside a delegated tree" ;;
+        *"scanned: 5 files"*) pass "multi-scope: delegated tree covers its aliased child once" ;;
+        *) fail "multi-scope: delegated child counted twice (got: $dry)" ;;
+    esac
+
+    # A retried child and a firmlinked parent must not form a self-clone.
+    mkdir -p "$d/tree/gate/parent/child"
+    head -c 65536 /dev/urandom >"$d/tree/gate/parent/child/solo"
+    cp -c "$d/tree/gate/parent/child/solo" "$d/outside/twin"
+    chmod 111 "$d/tree/gate"
+    rc=0
+    dry=$("$SCRIPT" --scope "$d/tree/gate/parent/child" --scope "/System/Volumes/Data$d/tree/gate/parent" --scope "$d/tree" --min 1 2>/dev/null) || rc=$?
+    chmod 755 "$d/tree/gate"
+    case "$rc:$dry" in
+        *"not re-hashed:"*) fail "multi-scope: retried child paired with itself" ;;
+        0:*"scanned: 1 files"*) pass "multi-scope: retried child covered once through aliased parent" ;;
+        *) fail "multi-scope: unexpected retried scan (rc=$rc, got: $dry)" ;;
+    esac
+fi
+
 # A distinct canonical file makes double counting either destination visible.
 d="$WORK/multi-scope-alias"
 mkdir -p "$d/a" "$d/z"

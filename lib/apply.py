@@ -906,6 +906,9 @@ def dedupe_group(
     already_shared = 0
     already_shared_logical = 0
     already_shared_allocated = 0
+    # fclones can return multiple paths to one destination through aliased
+    # scopes. Count it once, using its identity before any swaps in this group.
+    destinations: set[tuple[int, int]] = set()
     for dup, seen in zip(files[1:], inspected[1:], strict=True):
         dst = seen.st
         if dst is None:
@@ -914,6 +917,10 @@ def dedupe_group(
             continue
         if not _clone_candidate(dup, dst, cst, skips):
             continue
+        identity = (dst.st_dev, dst.st_ino)
+        if identity in destinations:
+            continue
+        destinations.add(identity)
         # Already cloned on an earlier run? The same full extent map on the same
         # device means dup and canonical share ALL their storage, so re-cloning
         # would only churn the inode and reclaim nothing. Count it as

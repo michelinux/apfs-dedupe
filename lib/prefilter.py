@@ -438,20 +438,6 @@ class _Listed(NamedTuple):
     subdirs: list[str]
 
 
-def _normalize_scopes(scopes: str | Sequence[str]) -> list[str]:
-    """Collapse duplicate and nested scopes so each directory is walked once.
-    Walking a descendant twice would record every file under it twice in
-    Walk.clones and turn a single file into a false clone set with itself."""
-    raw = [scopes] if isinstance(scopes, str) else list(scopes)
-    normalized = [s.rstrip("/") or "/" for s in raw]
-    kept: list[str] = []
-    for s in sorted(set(normalized), key=len):
-        if any(k == "/" or s.startswith(k + "/") for k in kept):
-            continue
-        kept.append(s)
-    return kept
-
-
 class Walk:
     """The scopes' files split into fclones' input and the withheld clone sets.
 
@@ -465,7 +451,24 @@ class Walk:
     def __init__(
         self, scopes: str | Sequence[str], min_size: int, excludes: Sequence[str]
     ) -> None:
-        self.scopes = _normalize_scopes(scopes)
+        # Keep the first spelling of each directory, including aliases on
+        # case-insensitive volumes and paths through firmlinks.
+        roots: dict[tuple[int, int], str] = {}
+        raw = [scopes] if isinstance(scopes, str) else scopes
+        paths = list(dict.fromkeys(s.rstrip("/") or "/" for s in raw))
+        for path in paths:
+            st = os.lstat(path)
+            roots.setdefault((st.st_dev, st.st_ino), path)
+        # An exclude may match only one spelling. Let fclones filter the
+        # original paths and dedupe_group account for surviving aliases.
+        self.overlap = bool(excludes) and len(paths) != len(roots)
+        self.requested = paths if self.overlap else list(roots.values())
+        self.scopes: list[str] = []
+        self.root_ids: set[tuple[int, int]] = set()
+        for identity, path in sorted(roots.items(), key=lambda item: len(item[1])):
+            if not any(p == "/" or path.startswith(p + "/") for p in self.scopes):
+                self.scopes.append(path)
+                self.root_ids.add(identity)
         self.min_size = max(1, min_size)
         self.prune = _Prune(excludes)
         self.might_exclude = _MightExclude(excludes)
@@ -489,7 +492,15 @@ class Walk:
     def run(self, out: Callable[[str], None], workers: int = 1) -> None:
         """Offer fclones its input through out, holding back the clone sets for
         sets()."""
-        self._list_all(workers)
+        if not self.overlap:
+            self._list_all(workers)
+        # A searchable but unreadable ancestor can hide a named descendant.
+        # Withhold nothing so the shell passes every original root to fclones.
+        if self.overlap or any(path not in self.listed for path in self.requested):
+            self.clones.clear()
+            for path in self.requested:
+                out(path)
+            return
         withheld = {p for _size, files in self.sets() for p in files[1:]}
         scope_set = set(self.scopes)
         split: set[str] = set()
@@ -589,6 +600,11 @@ class Walk:
                 if e.mounted_on or e.dev != self.scope_dev:
                     continue  # --one-fs
                 if self.prune.matches(path):
+                    continue
+                # A nested root spelled through an alias escaped the prefix
+                # check. Walking both would count the same files twice.
+                if (e.dev, e.ino) in self.root_ids:
+                    self.overlap = True
                     continue
                 subdirs.append(name)
                 if not e.flags & SF_DATALESS:

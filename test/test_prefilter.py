@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -573,6 +574,83 @@ def test_multi_scope(root: Path) -> None:
         not sets2 and offered2 == [str(d / "a")],
         f"sets={sets2} offered={offered2}",
     )
+    # An intermediate symlink gives two names for the same directory even
+    # on case-sensitive APFS. The final component is a real directory.
+    (d / "alias").symlink_to(d / "a")
+    sub = str(d / "a" / "sub")
+    alias = str(d / "alias" / "sub")
+    w3 = prefilter.Walk([sub, alias], 1, [])
+    offered3: list[str] = []
+    w3.run(offered3.append, 2)
+    check(
+        "multi-scope: directory aliases offer a single file just once",
+        not list(w3.sets()) and offered3 == [sub],
+    )
+
+    # Keep a real clone pair elsewhere so the bug would activate --stdin.
+    # Simulate a searchable but unlistable parent independently of user ID.
+    parent = str(d / "a")
+    scopes = [str(d), sub]
+    list_dir = prefilter.list_dir
+
+    def deny_parent(path: str) -> list[prefilter.Entry]:
+        if path == parent:
+            raise PermissionError(path)
+        return list_dir(path)
+
+    clone(d / "b" / "shared", d / "b" / "another")
+    w4 = prefilter.Walk(scopes, 1, [])
+    offered4: list[str] = []
+    with patch.object(prefilter, "list_dir", deny_parent):
+        w4.run(offered4.append, 2)
+    check(
+        "multi-scope: an unreached nested root restores the plain scan",
+        not list(w4.sets()) and offered4 == scopes,
+    )
+
+    # The parent walk reaches sub under a different name. The pair in b
+    # would otherwise enable stdin and solo would be its own duplicate.
+    aliased = [parent, alias, str(d / "b")]
+    w5 = prefilter.Walk(aliased, 1, [])
+    offered5: list[str] = []
+    w5.run(offered5.append, 2)
+    check(
+        "multi-scope: a nested alias restores the plain scan",
+        not list(w5.sets()) and offered5 == aliased,
+    )
+
+    # Only the second spelling survives the exclude. Dropping it would
+    # hide solo when the clone pair in b enables stdin.
+    filtered = [alias, sub, str(d / "b")]
+    w6 = prefilter.Walk(filtered, 1, ["**/alias/**"])
+    offered6: list[str] = []
+    w6.run(offered6.append, 2)
+    check(
+        "multi-scope: excludes can distinguish aliases of the same root",
+        not list(w6.sets()) and offered6 == filtered,
+    )
+
+    # A plain scan can return both names as duplicates of a third file.
+    copy = d / "b" / "copy"
+    copy.write_bytes((d / "a" / "sub" / "solo").read_bytes())
+    for source, shared in [(copy, False), (d / "outside" / "twin", True)]:
+        paths = [
+            engine.FullPath(str(source)),
+            engine.FullPath(sub + "/solo"),
+            engine.FullPath(alias + "/solo"),
+        ]
+        result = engine.dedupe_group(
+            paths,
+            [engine._inspect(p) for p in paths],
+            None,
+            engine._Skips(lambda _: None, False),
+            lambda _: None,
+        )
+        check(
+            f"multi-scope: count an aliased destination once (shared={shared})",
+            (result.cloned, result.already_shared) == (int(not shared), int(shared)),
+        )
+
     check(
         "multi-scope: check refuses scopes on different volumes",
         prefilter.check([str(d / "a"), "/dev"], "1", []) is not None,

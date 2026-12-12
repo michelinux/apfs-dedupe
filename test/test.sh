@@ -1417,6 +1417,60 @@ case "$rerun" in
     *) fail "multi-scope: re-run did not withhold cross-scope clone (got: $rerun)" ;;
 esac
 
+# An execute-only directory blocks listing but permits a named descendant.
+# A separate clone pair proves the prefilter stayed active.
+d="$WORK/multi-scope-nested"
+mkdir -p "$d/top/gate/child"
+head -c 65536 /dev/urandom >"$d/top/c1"
+cp -c "$d/top/c1" "$d/top/c2"
+head -c 65536 /dev/urandom >"$d/top/gate/child/dup1"
+cp "$d/top/gate/child/dup1" "$d/top/gate/child/dup2"
+chmod 111 "$d/top/gate"
+rc=0
+nested=$("$SCRIPT" --scope "$d/top" --scope "$d/top/gate/child" --min 1 2>/dev/null) || rc=$?
+chmod 755 "$d/top/gate"
+case "$rc:$nested" in
+    0:*"would clone "*"$d/top/gate/child/dup"*"not re-hashed: 1 files"*) pass "multi-scope: named child behind execute-only parent stays prefiltered" ;;
+    *) fail "multi-scope: nested scan failed (rc=$rc, got: $nested)" ;;
+esac
+
+# A distinct canonical file makes double counting either destination visible.
+d="$WORK/multi-scope-alias"
+mkdir -p "$d/a" "$d/z"
+head -c 65536 /dev/urandom >"$d/a/hit"
+cp "$d/a/hit" "$d/z/hit"
+for alias in "/System/Volumes/Data$d/z" "$d/Z"; do
+    [ "$alias" -ef "$d/z" ] || continue
+    dry=$("$SCRIPT" --scope "$d/a" --scope "$alias" --scope "$d/z" --min 1 2>/dev/null)
+    case "$dry" in
+        *"scanned: 2 files"*"would reclaim:"*"across 1 files"*) pass "multi-scope: counts $alias once even with no withheld files" ;;
+        *) fail "multi-scope: alias inflated scan totals (got: $dry)" ;;
+    esac
+    dry=$("$SCRIPT" --scope "$d/a" --scope "$alias" --scope "$d/z" --exclude '*.log' --min 1 2>/dev/null)
+    case "$dry" in
+        *"would reclaim:"*"across 1 files"*) pass "multi-scope: plain scan counts $alias once in savings" ;;
+        *) fail "multi-scope: alias inflated savings (got: $dry)" ;;
+    esac
+done
+if [ "/System/Volumes/Data$d/z" -ef "$d/z" ]; then
+    dry=$("$SCRIPT" --scope "$d/a" --scope "$d/z" --scope "/System/Volumes/Data$d/z" --exclude "$d/z/**" --min 1 2>/dev/null)
+    case "$dry" in
+        *"would clone "*"/System/Volumes/Data$d/z/hit"*) pass "multi-scope: only the permitted alias survives" ;;
+        *) fail "multi-scope: path-specific exclude lost the permitted alias (got: $dry)" ;;
+    esac
+fi
+
+# fclones reports the on-disk spelling. A withheld clone must join the
+# group containing its representative even when the uppercase name came first.
+if [ "$d/Z" -ef "$d/z" ]; then
+    cp -c "$d/z/hit" "$d/z/twin"
+    dry=$("$SCRIPT" --scope "$d/a" --scope "$d/Z" --scope "$d/z" --min 1 2>/dev/null)
+    case "$dry" in
+        *"not re-hashed: 1 files"*"would reclaim:"*"across 2 files"*) pass "multi-scope: case alias joins the existing clone to its group" ;;
+        *) fail "multi-scope: case alias split the clone group (got: $dry)" ;;
+    esac
+fi
+
 # ---- repeatable --scope with spaces and interleaved --exclude survives whole --
 # Stub fclones to record its argv, invoke from a cwd containing a decoy match,
 # and verify both spaced scopes and interleaved excludes arrive unsplit and

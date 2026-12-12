@@ -43,8 +43,8 @@ UTF-8), is offered to fclones as a directory, which fclones walks itself, so its
 errors and its results are what they were without the prefilter.
 
 Output: fclones' input on stdout, one path per line, and the withheld sets as
-JSON in --shared-out. When nothing is withheld stdout is empty and the wrapper
-runs the plain fclones walk. Exit status 3 (the reason on stderr) means the
+JSON in --shared-out. With nothing withheld, stdout is empty unless duplicate
+roots were collapsed. Exit status 3 (the reason on stderr) means the
 prefilter cannot run with these arguments and the wrapper should do the same.
 
 macOS / APFS only. See docs/architecture.md "Re-runs: hashing only what changed".
@@ -62,6 +62,7 @@ import re
 import struct
 import sys
 import threading
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from typing import IO, NamedTuple, cast
 
@@ -134,6 +135,8 @@ _lib.getattrlistbulk.argtypes = (
     ctypes.c_uint64,
 )
 _lib.getattrlistbulk.restype = ctypes.c_int
+_lib.realpath.argtypes = (ctypes.c_char_p, ctypes.c_void_p)
+_lib.realpath.restype = ctypes.c_char_p
 
 # With FSOPT_PACK_INVAL_ATTRS every requested attribute of the groups that apply
 # to an entry is packed, zero-filled where the volume has no value, so a file
@@ -304,6 +307,11 @@ def list_dir(path: str) -> list[Entry]:
 _SEGMENT_SAFE = re.compile(r"[^*?\[\]{}\\/]*(?:[*?][^*?\[\]{}\\/]*)*")
 
 
+def _fold(text: str) -> str:
+    # APFS can resolve alternate Unicode compositions of the same name.
+    return unicodedata.normalize("NFC", text.casefold())
+
+
 class _Prune:
     """Patterns of the one shape that names whole directories: **/a/b/** where each
     segment is a literal or uses only * and ?, matched within one component (the
@@ -319,6 +327,20 @@ class _Prune:
                 s and s != "**" and _SEGMENT_SAFE.fullmatch(s) for s in segs
             ):
                 self.rules.append(segs)
+
+    def may_distinguish(self, paths: Sequence[str], patterns: Sequence[str]) -> bool:
+        # A **/a/b/** rule can distinguish two roots only if it can start
+        # inside a root. Otherwise every match starts in their common subtree.
+        # Leave other glob forms, including embedded **, to fclones.
+        if len(self.rules) != len(patterns):
+            return True
+        parts = {part.casefold() for path in paths for part in path.split("/") if part}
+        return any(
+            "?" in rule[0]
+            or "**" in rule[0]
+            or any(fnmatch.fnmatchcase(part, rule[0].casefold()) for part in parts)
+            for rule in self.rules
+        )
 
     def matches(self, path: str) -> bool:
         if not self.rules:
@@ -438,6 +460,23 @@ class _Listed(NamedTuple):
     subdirs: list[str]
 
 
+def _scope_spelling(path: str, st: os.stat_result) -> str:
+    # merge_shared joins by path. Like fclones, use Darwin realpath's on-disk
+    # case, but never redirect a scope through a symlink or to another inode.
+    buf = ctypes.create_string_buffer(1024)  # Darwin PATH_MAX
+    raw = _lib.realpath(os.fsencode(path), buf)
+    if raw:
+        real = _describable(raw)
+        if (
+            real
+            and real != path
+            and _fold(real) == _fold(path)
+            and os.path.samestat(st, os.lstat(real))
+        ):
+            return real
+    return path
+
+
 class Walk:
     """The scopes' files split into fclones' input and the withheld clone sets.
 
@@ -451,17 +490,24 @@ class Walk:
     def __init__(
         self, scopes: str | Sequence[str], min_size: int, excludes: Sequence[str]
     ) -> None:
-        # Keep the first spelling of each directory, including aliases on
-        # case-insensitive volumes and paths through firmlinks.
+        # Prefer the spelling fclones would sort first for the canonical file.
         roots: dict[tuple[int, int], str] = {}
         raw = [scopes] if isinstance(scopes, str) else scopes
         paths = list(dict.fromkeys(s.rstrip("/") or "/" for s in raw))
         for path in paths:
             st = os.lstat(path)
-            roots.setdefault((st.st_dev, st.st_ino), path)
+            path = _scope_spelling(path, st)
+            key = (st.st_dev, st.st_ino)
+            if key not in roots or self._fclones_order(path) < self._fclones_order(
+                roots[key]
+            ):
+                roots[key] = path
         # An exclude may match only one spelling. Let fclones filter the
         # original paths and dedupe_group account for surviving aliases.
-        self.overlap = bool(excludes) and len(paths) != len(roots)
+        self.prune = _Prune(excludes)
+        self.overlap = len(paths) != len(roots) and self.prune.may_distinguish(
+            [*paths, *roots.values()], excludes
+        )
         self.requested = paths if self.overlap else list(roots.values())
         self.scopes: list[str] = []
         self.root_ids: set[tuple[int, int]] = set()
@@ -470,7 +516,6 @@ class Walk:
                 self.scopes.append(path)
                 self.root_ids.add(identity)
         self.min_size = max(1, min_size)
-        self.prune = _Prune(excludes)
         self.might_exclude = _MightExclude(excludes)
         self.scope_dev = os.lstat(self.scopes[0]).st_dev
         # (dev, clone id, size) -> (inode, path) of the files sharing that stream.
@@ -583,7 +628,18 @@ class Walk:
         carry, is not recorded: nothing under it is withheld, so it is offered
         whole and fclones lists it (and reports why it cannot)."""
         if isinstance(listed, OSError):
-            return []
+            # fclones cannot descend through a permission denial either.
+            # Queue the nearest explicit descendants as independent roots.
+            # Other errors may be specific to the bulk listing API.
+            retry: list[str] = []
+            if listed.errno == errno.EACCES:
+                for path in sorted(self.requested, key=len):
+                    if path.startswith(d + "/") and not any(
+                        path.startswith(root + "/") for root in retry
+                    ):
+                        retry.append(path)
+                self.scopes.extend(retry)
+            return retry
         names = [_describable(e.name) for e in listed]
         if any(n is None for n in names):
             return []
@@ -708,8 +764,10 @@ def main(argv: Sequence[str] | None = None, stdout: IO[str] = sys.stdout) -> int
     offered: list[str] = []
     walk.run(offered.append, args.workers or inspect_workers())
     sets = list(walk.sets())
-    if sets:
-        stdout.writelines(p + "\n" for p in offered)
+    if sets or len(walk.requested) < len(args.scope):
+        # Even without clones, passing the original argv would scan aliases
+        # twice. Preserve explicit nested roots when doing a plain scan.
+        stdout.writelines(p + "\n" for p in (offered if sets else walk.requested))
         stdout.flush()
     report = {
         "withheld": sum(len(files) - 1 for _size, files in sets),

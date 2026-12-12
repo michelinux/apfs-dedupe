@@ -11,6 +11,7 @@ against real fclones, since fclones is what applies the patterns.
 Run by test/test.sh, as the invoking user.
 """
 
+import errno
 import json
 import mmap
 import os
@@ -588,20 +589,20 @@ def test_multi_scope(root: Path) -> None:
     )
 
     # Keep a real clone pair elsewhere so the bug would activate --stdin.
-    # Simulate a searchable but unlistable parent independently of user ID.
+    # A bulk decoding error does not prove that fclones cannot list the parent.
     parent = str(d / "a")
     scopes = [str(d), sub]
     list_dir = prefilter.list_dir
 
-    def deny_parent(path: str) -> list[prefilter.Entry]:
+    def bad_listing(path: str) -> list[prefilter.Entry]:
         if path == parent:
-            raise PermissionError(path)
+            raise OSError(errno.EBADMSG, "bad record", path)
         return list_dir(path)
 
     clone(d / "b" / "shared", d / "b" / "another")
     w4 = prefilter.Walk(scopes, 1, [])
     offered4: list[str] = []
-    with patch.object(prefilter, "list_dir", deny_parent):
+    with patch.object(prefilter, "list_dir", bad_listing):
         w4.run(offered4.append, 2)
     check(
         "multi-scope: an unreached nested root restores the plain scan",
@@ -629,6 +630,18 @@ def test_multi_scope(root: Path) -> None:
         "multi-scope: excludes can distinguish aliases of the same root",
         not list(w6.sets()) and offered6 == filtered,
     )
+
+    # APFS preserves the created spelling even when another composition
+    # resolves to the same directory. fclones reports the created spelling.
+    composed = d / "z\u00e9"
+    decomposed = d / "ze\u0301"
+    composed.mkdir()
+    if decomposed.exists() and composed.samefile(decomposed):
+        names = prefilter.Walk([str(decomposed), str(composed)], 1, [])
+        check(
+            "multi-scope: Unicode aliases use the on-disk name",
+            names.scopes == [str(composed)],
+        )
 
     # A plain scan can return both names as duplicates of a third file.
     copy = d / "b" / "copy"

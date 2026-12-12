@@ -546,8 +546,8 @@ fclones_group() {
 # rest on stdin: the directories holding nothing withheld, which fclones walks as
 # usual, and the files of the few that do. It reads the same --scope and --exclude
 # arguments, and fclones still applies every filter to what it is given. When
-# nothing is withheld, or the prefilter cannot run here (status 3, reason on
-# stderr), the scan is the plain fclones walk.
+# nothing is withheld, only collapsed roots require stdin. If the prefilter
+# cannot run (status 3, reason on stderr), use the original scope arguments.
 rc=0
 prc=0
 USE_SHARED=""
